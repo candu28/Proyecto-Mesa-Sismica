@@ -1,0 +1,77 @@
+# =============================================================================
+# Python
+# =============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+.venv/
+venv/
+ENV/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# =============================================================================
+# Arduino / ESP32 / PlatformIO
+# =============================================================================
+.pio/
+.pioenvs/
+.piolibdeps/
+.clang_complete
+.gcc-flags.json
+compile_commands.json
+*.bin
+*.elf
+*.hex
+*.map
+*.o
+*.d
+*.eep
+build.options.json
+# Evitar subir credenciales locales si se usa un header privado
+secrets.h
+wifi_credentials.h
+
+# =============================================================================
+# Broker Mosquitto / Logs / Datos temporales
+# =============================================================================
+*.log
+*.db
+mosquitto.db
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+.env
+.env.*
+
+# =============================================================================
+# IDEs y Sistema Operativo
+# =============================================================================
+.vscode/
+.idea/
+*.sublime-workspace
+.DS_Store
+Thumbs.db
+desktop.ini

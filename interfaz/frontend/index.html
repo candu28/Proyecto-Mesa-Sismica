@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Mesa Sísmica 1D — Telemetría MQTT y Análisis FFT</title>
+    <!-- Tailwind CSS (CDN para desarrollo local) -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Chart.js (CDN para sismograma y espectro FFT) -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+    <!-- Barra superior de estado -->
+    <header class="border-b border-slate-800 bg-slate-900/80 px-6 py-4 flex items-center justify-between">
+        <div>
+            <h1 class="text-xl font-bold tracking-tight">Mesa Sísmica Unidireccional 1D</h1>
+            <p class="text-xs text-slate-400">ESP32-C3 · A4988 · MPU6050 · Telemetría Wi-Fi/MQTT · Análisis FFT</p>
+        </div>
+        <div class="flex items-center gap-4 text-sm">
+            <span id="ws-status" class="px-3 py-1 rounded-full bg-slate-800 text-slate-300">WebSocket: Desconectado</span>
+            <span id="mqtt-status" class="px-3 py-1 rounded-full bg-slate-800 text-slate-300">MQTT: Desconectado</span>
+        </div>
+    </header>
+
+    <main class="max-w-7xl mx-auto p-6 space-y-6">
+        <!-- Sección 1: Control del motor y perfiles Escala de Richter -->
+        <section class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <div class="panel-card lg:col-span-2">
+                <h2 class="section-title">Perfiles de la Escala de Richter y Control Manual</h2>
+                <!-- Botones de perfiles predefinidos -->
+                <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
+                    <button data-profile="micro" class="profile-btn">Micro</button>
+                    <button data-profile="leve" class="profile-btn">Leve</button>
+                    <button data-profile="moderado" class="profile-btn">Moderado</button>
+                    <button data-profile="fuerte" class="profile-btn">Fuerte</button>
+                </div>
+
+                <!-- Control manual de frecuencia -->
+                <div class="flex flex-col sm:flex-row items-center gap-4">
+                    <label for="freq-slider" class="text-sm text-slate-300 whitespace-nowrap">
+                        Frecuencia: <strong id="freq-value">0.0 Hz</strong>
+                    </label>
+                    <input id="freq-slider" type="range" min="0" max="12" step="0.1" value="0" class="w-full" />
+                    <button id="btn-stop" class="px-4 py-2 rounded bg-red-600 hover:bg-red-500 text-sm font-semibold">
+                        Detener
+                    </button>
+                </div>
+            </div>
+
+            <!-- Configuración mecánica y QoS -->
+            <div class="panel-card space-y-3">
+                <h2 class="section-title">Configuración Mecánica y Red</h2>
+                <div class="text-sm space-y-2">
+                    <label class="block">
+                        <span class="text-slate-400">Diseño mecánico</span>
+                        <select id="select-design" class="mt-1 w-full rounded bg-slate-800 border border-slate-700 p-2">
+                            <option value="1.0">Diseño 1 — Biela directa (1:1)</option>
+                            <option value="2.0">Diseño 2 — Polea GT2 (1:2)</option>
+                        </select>
+                    </label>
+                    <label class="block">
+                        <span class="text-slate-400">Radio excéntrico</span>
+                        <select id="select-radius" class="mt-1 w-full rounded bg-slate-800 border border-slate-700 p-2">
+                            <option value="8">8 mm</option>
+                            <option value="12" selected>12 mm</option>
+                            <option value="16">16 mm</option>
+                        </select>
+                    </label>
+                    <label class="block">
+                        <span class="text-slate-400">QoS Telemetría MQTT</span>
+                        <select id="select-qos" class="mt-1 w-full rounded bg-slate-800 border border-slate-700 p-2">
+                            <option value="0" selected>QoS 0 (At most once)</option>
+                            <option value="1">QoS 1 (At least once)</option>
+                        </select>
+                    </label>
+                </div>
+            </div>
+        </section>
+
+        <!-- Sección 2: Indicadores clave (PGA y Red) -->
+        <section class="grid grid-cols-2 md:grid-cols-5 gap-4">
+            <div class="metric-card">
+                <span class="metric-label">PGA Teórico</span>
+                <span id="metric-pga-theo" class="metric-value">0.00 g</span>
+            </div>
+            <div class="metric-card">
+                <span class="metric-label">PGA Medido</span>
+                <span id="metric-pga-meas" class="metric-value">0.00 g</span>
+            </div>
+            <div class="metric-card">
+                <span class="metric-label">Ancho de Banda B_s (95%)</span>
+                <span id="metric-bs" class="metric-value">0.00 Hz</span>
+            </div>
+            <div class="metric-card">
+                <span class="metric-label">RTT / Jitter</span>
+                <span id="metric-rtt-jitter" class="metric-value">-- / -- ms</span>
+            </div>
+            <div class="metric-card">
+                <span class="metric-label">Pérdida de Paquetes</span>
+                <span id="metric-loss" class="metric-value">0.00 %</span>
+            </div>
+        </section>
+
+        <!-- Sección 3: Gráficas en vivo (Sismograma y Espectro FFT) -->
+        <section class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div class="panel-card">
+                <h2 class="section-title">Sismograma en Vivo (MPU6050 — 66.6 Hz)</h2>
+                <div class="h-64">
+                    <canvas id="chart-seismogram"></canvas>
+                </div>
+            </div>
+            <div class="panel-card">
+                <h2 class="section-title">Espectro FFT y Ancho de Banda Efectivo (B_s 95%)</h2>
+                <div class="h-64">
+                    <canvas id="chart-fft"></canvas>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <script src="app.js"></script>
+</body>
+</html>

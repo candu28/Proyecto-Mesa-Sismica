@@ -1,0 +1,51 @@
+/* styles.css — Estilos base complementarios para el dashboard de la Mesa Sísmica 1D */
+
+.panel-card {
+    background-color: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgb(30, 41, 59);
+    border-radius: 0.75rem;
+    padding: 1.25rem;
+}
+
+.section-title {
+    font-size: 0.95rem;
+    font-weight: 600;
+    color: rgb(226, 232, 240);
+    margin-bottom: 0.75rem;
+}
+
+.profile-btn {
+    padding: 0.6rem 0.75rem;
+    border-radius: 0.5rem;
+    background-color: rgb(30, 41, 59);
+    border: 1px solid rgb(51, 65, 85);
+    font-size: 0.875rem;
+    font-weight: 600;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.profile-btn:hover {
+    background-color: rgb(51, 65, 85);
+    border-color: rgb(56, 189, 248);
+}
+
+.metric-card {
+    background-color: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgb(30, 41, 59);
+    border-radius: 0.75rem;
+    padding: 0.9rem 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+}
+
+.metric-label {
+    font-size: 0.75rem;
+    color: rgb(148, 163, 184);
+}
+
+.metric-value {
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: rgb(56, 189, 248);
+}
