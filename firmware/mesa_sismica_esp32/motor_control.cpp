@@ -1,15 +1,15 @@
 /**
  * @file motor_control.cpp
- * @brief Implementación base (esqueleto) del controlador del motor paso a paso.
+ * @brief Implementación definitiva del controlador de motor con FastAccelStepper.
  */
 
 #include "motor_control.h"
 #include <math.h>
 
 MotorControl::MotorControl()
-    : _lastStepMicros(0),
-      _lastRampMillis(0),
-      _stepIntervalMicros(0) {
+    : _stepper(nullptr),
+      _ready(false),
+      _stopping(false) {
     _state.enabled           = false;
     _state.running           = false;
     _state.direction         = true;
@@ -19,84 +19,198 @@ MotorControl::MotorControl()
     _state.eccentricRadiusMm = DEFAULT_ECCENTRIC_RADIUS_MM;
 }
 
-void MotorControl::begin() {
-    pinMode(PIN_STEP, OUTPUT);
-    pinMode(PIN_DIR, OUTPUT);
-    pinMode(PIN_ENABLE, OUTPUT);
+bool MotorControl::begin() {
+    _engine.init();
+    _stepper = _engine.stepperConnectToPin(PIN_STEP);
 
-    digitalWrite(PIN_STEP, LOW);
-    digitalWrite(PIN_DIR, _state.direction ? HIGH : LOW);
-    // A4988: ENABLE es activo en BAJO; HIGH lo mantiene deshabilitado al arrancar
-    digitalWrite(PIN_ENABLE, HIGH);
-    _state.enabled = false;
+    if (_stepper == nullptr) {
+        // Fallback seguro: asegurar driver deshabilitado
+        pinMode(PIN_ENABLE, OUTPUT);
+        digitalWrite(PIN_ENABLE, HIGH);
+        _ready = false;
+        return false;
+    }
+
+    _stepper->setDirectionPin(PIN_DIR);
+    // A4988: ENABLE activo en BAJO -> low_active_enables_stepper = true
+    _stepper->setEnablePin(PIN_ENABLE, true);
+    _stepper->setAutoEnable(false);
+    _stepper->disableOutputs();
+
+    _state.enabled  = false;
+    _state.running  = false;
+    _stopping       = false;
+    _ready          = true;
+    return true;
 }
 
 void MotorControl::setEnabled(bool enable) {
-    _state.enabled = enable;
-    digitalWrite(PIN_ENABLE, enable ? LOW : HIGH);
-    if (!enable) {
-        _state.running = false;
+    if (!_ready) {
+        return;
+    }
+
+    if (enable) {
+        _stepper->enableOutputs();
+        _state.enabled = true;
+    } else {
+        _stepper->forceStop();
+        _stepper->disableOutputs();
+        _state.enabled       = false;
+        _state.running       = false;
+        _state.targetFreqHz  = 0.0f;
         _state.currentFreqHz = 0.0f;
-        _state.targetFreqHz = 0.0f;
+        _stopping            = false;
     }
 }
 
 void MotorControl::setTargetFrequency(float freqHz) {
-    // TODO (Fase 2): Validar límites [0, MAX_FREQ_HZ] y habilitar driver si freqHz > 0
-    if (freqHz <= 0.0f) {
-        _state.targetFreqHz = 0.0f;
+    if (!_ready) {
         return;
     }
+
+    if (freqHz <= 0.05f) {
+        stop(false);
+        return;
+    }
+
     _state.targetFreqHz = constrain(freqHz, MIN_FREQ_HZ, MAX_FREQ_HZ);
+
+    const float currentStepsPerSec = static_cast<float>(abs(_stepper->getCurrentSpeedInMilliHz(true))) / 1000.0f;
+    const float targetStepsPerSec  = frequencyToStepsPerSec(_state.targetFreqHz);
+    const uint32_t accelStepsS2    = computeRampAcceleration(currentStepsPerSec, targetStepsPerSec);
+
+    _stepper->enableOutputs();
+    _stepper->setAcceleration(accelStepsS2);
+    _stepper->setSpeedInHz(static_cast<uint32_t>(lroundf(targetStepsPerSec)));
+
+    if (_state.direction) {
+        _stepper->runForward();
+    } else {
+        _stepper->runBackward();
+    }
+    _stepper->applySpeedAcceleration();
+
+    _state.enabled = true;
     _state.running = true;
+    _stopping      = false;
 }
 
 void MotorControl::stop(bool emergency) {
-    _state.targetFreqHz = 0.0f;
-    if (emergency) {
-        _state.currentFreqHz = 0.0f;
-        _state.running = false;
-        setEnabled(false);
+    if (!_ready) {
+        return;
     }
-    // Si no es emergencia, update() aplicará la rampa de desaceleración hasta 0 Hz
+
+    _state.targetFreqHz = 0.0f;
+
+    if (emergency) {
+        _stepper->forceStop();
+        _stepper->disableOutputs();
+        _state.currentFreqHz = 0.0f;
+        _state.running       = false;
+        _state.enabled       = false;
+        _stopping            = false;
+        return;
+    }
+
+    // Soft-Stop de 1.5 s
+    if (_stepper->isRunning()) {
+        const float currentStepsPerSec = static_cast<float>(abs(_stepper->getCurrentSpeedInMilliHz(true))) / 1000.0f;
+        const uint32_t decelStepsS2    = computeRampAcceleration(currentStepsPerSec, 0.0f);
+        _stepper->setAcceleration(decelStepsS2);
+        _stepper->stopMove();
+        _stopping = true;
+    } else {
+        _stepper->disableOutputs();
+        _state.currentFreqHz = 0.0f;
+        _state.running       = false;
+        _state.enabled       = false;
+        _stopping            = false;
+    }
+}
+
+void MotorControl::setDirection(bool forward) {
+    if (_state.direction == forward) {
+        return;
+    }
+    _state.direction = forward;
+    if (_ready && _state.running && _state.targetFreqHz > 0.0f) {
+        setTargetFrequency(_state.targetFreqHz);
+    }
 }
 
 void MotorControl::setMechanicalParams(float pulleyRatio, float eccentricRadiusMm) {
-    if (pulleyRatio > 0.0f) {
+    bool ratioChanged = false;
+    if (pulleyRatio > 0.0f && fabsf(pulleyRatio - _state.pulleyRatio) > 0.001f) {
         _state.pulleyRatio = pulleyRatio;
+        ratioChanged = true;
     }
     if (eccentricRadiusMm > 0.0f) {
         _state.eccentricRadiusMm = eccentricRadiusMm;
     }
+
+    // Si cambió la relación de polea mientras gira, recalcular pasos/s para mantener la frecuencia
+    if (ratioChanged && _ready && _state.running && _state.targetFreqHz > 0.0f) {
+        setTargetFrequency(_state.targetFreqHz);
+    }
 }
 
 void MotorControl::update() {
-    // TODO (Fase 2):
-    // 1. Actualizar _state.currentFreqHz hacia _state.targetFreqHz usando DEFAULT_RAMP_RATE_HZ_S.
-    // 2. Recalcular _stepIntervalMicros = frequencyToStepIntervalUs(_state.currentFreqHz).
-    // 3. Generar pulso STEP (HIGH >= 2 us, luego LOW) cuando micros() - _lastStepMicros >= _stepIntervalMicros.
-    // Nota: Evaluar uso de timer hardware (hw_timer_t) o MCPWM/RMT si se requiere menor jitter de paso.
+    if (!_ready) {
+        return;
+    }
+
+    const bool hwRunning = _stepper->isRunning();
+    if (hwRunning) {
+        const float currentStepsPerSec = static_cast<float>(abs(_stepper->getCurrentSpeedInMilliHz(true))) / 1000.0f;
+        _state.currentFreqHz = stepsPerSecToFrequency(currentStepsPerSec);
+        _state.running       = true;
+    } else {
+        _state.currentFreqHz = 0.0f;
+        _state.running       = false;
+        if (_stopping) {
+            // Desenergizar driver A4988 al concluir Soft-Stop para evitar calentamiento
+            _stepper->disableOutputs();
+            _state.enabled = false;
+            _stopping      = false;
+        }
+    }
 }
 
 MotorState MotorControl::getState() const {
     return _state;
 }
 
-float MotorControl::computeTheoreticalPgaG() const {
-    // a_max = omega^2 * r = (2 * pi * f)^2 * (r_mm / 1000) / 9.80665
-    const float omega = 2.0f * PI * _state.currentFreqHz;
-    const float radiusM = _state.eccentricRadiusMm / 1000.0f;
-    return (omega * omega * radiusM) / 9.80665f;
+bool MotorControl::isReady() const {
+    return _ready;
 }
 
-uint32_t MotorControl::frequencyToStepIntervalUs(float freqHz) const {
+float MotorControl::computeTheoreticalPgaG() const {
+    // PGA = (2 * pi * f)^2 * (r_mm / 1000) / 9.80665
+    const float omega   = 2.0f * PI * _state.currentFreqHz;
+    const float radiusM = _state.eccentricRadiusMm / 1000.0f;
+    return (omega * omega * radiusM) / GRAVITY_MS2;
+}
+
+float MotorControl::frequencyToStepsPerSec(float freqHz) const {
     if (freqHz <= 0.0f) {
-        return 0;
+        return 0.0f;
     }
-    // Pasos por segundo = freq_mesa * pulleyRatio * (96 * 16)
-    const float stepsPerSec = freqHz * _state.pulleyRatio * static_cast<float>(MOTOR_STEPS_PER_REV);
-    if (stepsPerSec <= 0.0f) {
-        return 0;
+    // pasosPorSeg = frecuenciaHz * PULLEY_RATIO * STEPS_PER_REV * MICROSTEPS
+    return freqHz * _state.pulleyRatio * static_cast<float>(MOTOR_STEPS_PER_REV);
+}
+
+float MotorControl::stepsPerSecToFrequency(float stepsPerSec) const {
+    const float denom = _state.pulleyRatio * static_cast<float>(MOTOR_STEPS_PER_REV);
+    if (denom <= 0.0f || stepsPerSec <= 0.0f) {
+        return 0.0f;
     }
-    return static_cast<uint32_t>(1000000.0f / stepsPerSec);
+    return stepsPerSec / denom;
+}
+
+uint32_t MotorControl::computeRampAcceleration(float fromStepsPerSec, float toStepsPerSec) const {
+    const float deltaStepsPerSec = fabsf(toStepsPerSec - fromStepsPerSec);
+    const float rampSeconds      = static_cast<float>(RAMP_DURATION_MS) / 1000.0f;
+    const float accel            = deltaStepsPerSec / rampSeconds;
+    // Mínimo 100 pasos/s² para asegurar una transición estable en FastAccelStepper
+    return static_cast<uint32_t>(lroundf(fmaxf(100.0f, accel)));
 }

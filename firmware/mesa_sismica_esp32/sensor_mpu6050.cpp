@@ -1,59 +1,84 @@
 /**
  * @file sensor_mpu6050.cpp
- * @brief Implementación base (esqueleto) del driver MPU6050 por I2C a 400 kHz.
+ * @brief Implementación definitiva del módulo MPU6050 (I2C 400 kHz, calibración y desalineación).
  */
 
 #include "sensor_mpu6050.h"
-
-// Registros clave del MPU6050
-static constexpr uint8_t REG_PWR_MGMT_1   = 0x6B;
-static constexpr uint8_t REG_CONFIG       = 0x1A; // DLPF_CFG
-static constexpr uint8_t REG_ACCEL_CONFIG = 0x1C; // AFS_SEL
-static constexpr uint8_t REG_ACCEL_XOUT_H = 0x3B;
-static constexpr uint8_t REG_WHO_AM_I     = 0x75;
+#include <math.h>
 
 SensorMPU6050::SensorMPU6050()
     : _ready(false),
-      _offsetX(0.0f),
-      _offsetY(0.0f),
-      _offsetZ(0.0f) {}
+      _lastMisaligned(false),
+      _misalignmentCount(0),
+      _bias{0.0f, 0.0f, 0.0f} {}
 
 bool SensorMPU6050::begin() {
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-    Wire.setClock(I2C_CLOCK_HZ);
+    Wire.setClock(I2C_CLOCK_HZ); // Fast Mode 400 kHz
 
-    // TODO (Fase 2):
-    // 1. Verificar registro WHO_AM_I (0x68).
-    // 2. Despertar sensor escribiendo 0x00 en REG_PWR_MGMT_1.
-    // 3. Configurar rango ±4g escribiendo 0x08 en REG_ACCEL_CONFIG (AFS_SEL = 1).
-    // 4. Configurar DLPF a 21 Hz escribiendo MPU6050_DLPF_CFG (0x04) en REG_CONFIG.
-    _ready = false;
-    return _ready;
+    if (!_mpu.begin(MPU6050_I2C_ADDR, &Wire)) {
+        _ready = false;
+        return false;
+    }
+
+    _mpu.setAccelerometerRange(MPU6050_RANGE_4_G);
+    _mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+
+    _ready = true;
+    return true;
 }
 
 void SensorMPU6050::calibrate(uint16_t samples) {
     if (!_ready || samples == 0) {
         return;
     }
-    // TODO (Fase 2): Acumular `samples` lecturas crudas en reposo y calcular _offsetX, _offsetY, _offsetZ
-    // (manteniendo 1.0 g de referencia en el eje vertical Z si aplica).
-    _offsetX = 0.0f;
-    _offsetY = 0.0f;
-    _offsetZ = 0.0f;
+
+    double sumX = 0.0;
+    double sumY = 0.0;
+    double sumZ = 0.0;
+
+    for (uint16_t i = 0; i < samples; ++i) {
+        sensors_event_t a, g, temp;
+        _mpu.getEvent(&a, &g, &temp);
+        sumX += static_cast<double>(a.acceleration.x) / GRAVITY_MS2;
+        sumY += static_cast<double>(a.acceleration.y) / GRAVITY_MS2;
+        sumZ += static_cast<double>(a.acceleration.z) / GRAVITY_MS2;
+        delay(5);
+    }
+
+    _bias.ax = static_cast<float>(sumX / samples);
+    _bias.ay = static_cast<float>(sumY / samples);
+    // Mantener referencia física de +1.0 g en el eje vertical Z en reposo
+    _bias.az = static_cast<float>(sumZ / samples) - 1.0f;
+
+    _lastMisaligned    = false;
+    _misalignmentCount = 0;
 }
 
 bool SensorMPU6050::readAcceleration(AccelSample& outSample) {
     if (!_ready) {
         return false;
     }
-    int16_t rawX = 0, rawY = 0, rawZ = 0;
-    if (!readRawAccel(rawX, rawY, rawZ)) {
+
+    sensors_event_t a, g, temp;
+    if (!_mpu.getEvent(&a, &g, &temp)) {
         return false;
     }
 
-    outSample.ax = (static_cast<float>(rawX) / MPU6050_LSB_PER_G) - _offsetX;
-    outSample.ay = (static_cast<float>(rawY) / MPU6050_LSB_PER_G) - _offsetY;
-    outSample.az = (static_cast<float>(rawZ) / MPU6050_LSB_PER_G) - _offsetZ;
+    outSample.ax = (a.acceleration.x / GRAVITY_MS2) - _bias.ax;
+    outSample.ay = (a.acceleration.y / GRAVITY_MS2) - _bias.ay;
+    outSample.az = (a.acceleration.z / GRAVITY_MS2) - _bias.az;
+
+    // Detección de desalineación en ejes transversales (|ay| > 0.15 g o |az - 1.0| > 0.15 g)
+    outSample.misalignedY = fabsf(outSample.ay) > MISALIGNMENT_THRESHOLD_G;
+    outSample.misalignedZ = fabsf(outSample.az - 1.0f) > MISALIGNMENT_THRESHOLD_G;
+    outSample.misaligned  = outSample.misalignedY || outSample.misalignedZ;
+
+    _lastMisaligned = outSample.misaligned;
+    if (outSample.misaligned) {
+        ++_misalignmentCount;
+    }
+
     outSample.timestampMs = millis();
     return true;
 }
@@ -62,22 +87,18 @@ bool SensorMPU6050::isReady() const {
     return _ready;
 }
 
-bool SensorMPU6050::writeRegister(uint8_t reg, uint8_t value) {
-    Wire.beginTransmission(MPU6050_I2C_ADDR);
-    Wire.write(reg);
-    Wire.write(value);
-    return (Wire.endTransmission() == 0);
+bool SensorMPU6050::isMisaligned() const {
+    return _lastMisaligned;
 }
 
-bool SensorMPU6050::readRawAccel(int16_t& rawX, int16_t& rawY, int16_t& rawZ) {
-    // TODO (Fase 2): Solicitar 6 bytes a partir de REG_ACCEL_XOUT_H y reconstruir int16_t big-endian.
-    (void)REG_ACCEL_XOUT_H;
-    (void)REG_WHO_AM_I;
-    (void)REG_PWR_MGMT_1;
-    (void)REG_CONFIG;
-    (void)REG_ACCEL_CONFIG;
-    rawX = 0;
-    rawY = 0;
-    rawZ = 0;
-    return false;
+uint32_t SensorMPU6050::getMisalignmentCount() const {
+    return _misalignmentCount;
+}
+
+void SensorMPU6050::resetMisalignmentCount() {
+    _misalignmentCount = 0;
+}
+
+AccelBias SensorMPU6050::getBias() const {
+    return _bias;
 }

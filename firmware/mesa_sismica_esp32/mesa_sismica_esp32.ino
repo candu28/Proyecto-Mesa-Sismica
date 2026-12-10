@@ -3,10 +3,10 @@
  * @brief Sketch principal del nodo ESP32-C3 Super Mini — Mesa Sísmica Unidireccional 1D.
  *
  * Responsabilidades:
- *  - Orquestar los módulos: MotorControl, SensorMPU6050 y MqttClientManager.
- *  - Ejecutar el muestreo del acelerómetro a 66.6 Hz (cada 15 ms) sin bloquear pulsos STEP.
+ *  - Orquestar los módulos físicos definitivos: MotorControl (FastAccelStepper) y SensorMPU6050.
+ *  - Muestrear el acelerómetro a 66.6 Hz (cada 15 ms) con detección de desalineación transversal.
  *  - Atender comandos MQTT (`mesa/comando`) y publicar telemetría/estado (`mesa/telemetria`, `mesa/estado`).
- *  - Detener el motor de forma segura si se dispara el watchdog de red.
+ *  - Detener el motor suavemente si se dispara el watchdog de red.
  */
 
 #include "config.h"
@@ -26,14 +26,12 @@ static uint32_t telemetrySeq    = 0;
  * @brief Manejador de comandos entrantes desde `mesa/comando`.
  */
 void onMqttCommand(const MesaCommand& cmd) {
-    // TODO (Fase 2): Despachar acciones ("start", "stop", "emergency_stop", "set_freq", "calibrate", "ping")
     if (cmd.action == "emergency_stop") {
         motor.stop(true);
     } else if (cmd.action == "stop") {
         motor.stop(false);
     } else if (cmd.action == "set_freq" || cmd.action == "start") {
         motor.setMechanicalParams(cmd.pulleyRatio, cmd.eccentricRadiusMm);
-        motor.setEnabled(true);
         motor.setTargetFrequency(cmd.freqHz);
     } else if (cmd.action == "calibrate") {
         motor.stop(true);
@@ -47,29 +45,36 @@ void onMqttCommand(const MesaCommand& cmd) {
 void setup() {
     Serial.begin(115200);
     delay(200);
-    Serial.println(F("[INIT] Mesa Sismica 1D — ESP32-C3 Super Mini"));
+    Serial.println(F("[INIT] Mesa Sismica 1D — Firmware Modular"));
 
-    motor.begin();
+    if (motor.begin()) {
+        Serial.println(F("[MOTOR] FastAccelStepper inicializado correctamente."));
+    } else {
+        Serial.println(F("[MOTOR] ERROR: No se pudo asignar temporizador hardware al pin STEP."));
+    }
 
     if (sensor.begin()) {
-        Serial.println(F("[MPU6050] Sensor listo. Calibrando en reposo..."));
+        Serial.println(F("[MPU6050] Sensor listo (±4g, DLPF 21 Hz, I2C 400 kHz). Calibrando..."));
         sensor.calibrate();
+        AccelBias b = sensor.getBias();
+        Serial.print(F("[MPU6050] Bias (g): bx=")); Serial.print(b.ax, 4);
+        Serial.print(F(" by=")); Serial.print(b.ay, 4);
+        Serial.print(F(" bz=")); Serial.println(b.az, 4);
     } else {
-        Serial.println(F("[MPU6050] ERROR: No se detecto el sensor en I2C (GPIO 8/9)."));
+        Serial.println(F("[MPU6050] ERROR: No se detecto el sensor en I2C."));
     }
 
     mqtt.begin(onMqttCommand);
 }
 
 void loop() {
-    // 1. Actualización prioritaria del generador de pasos del motor
+    // 1. Sincronización de estado del generador hardware de pasos (FastAccelStepper)
     motor.update();
 
     // 2. Mantenimiento de Wi-Fi/MQTT y verificación del watchdog de red
     if (!mqtt.loop()) {
-        // Seguridad: si se pierde el enlace de red por encima del umbral, frenar motor
         if (motor.getState().running) {
-            Serial.println(F("[WATCHDOG] Red perdida: deteniendo motor."));
+            Serial.println(F("[WATCHDOG] Red perdida: ejecutando Soft-Stop."));
             motor.stop(false);
         }
     }
